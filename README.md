@@ -68,6 +68,19 @@ python contact_candidate.py --ply model.ply --rows rows.npy --support surface.np
 
 `--support` 接收可选的承托面行号。此程序在目标附近搜索单侧支撑，估计接触带的圆形范围。返回的 `center`、`normal`、`radius` 供上面的 repair 命令使用。仅当 `enough_sectors` 为真，且人工检查几何、开口及遮挡后才建议尝试。该标记只表示外围 12 个扇区中有至少 10 个具备初步覆盖。修补时仍会检查表面可靠性。模型包含多个断层时可能全部拒绝，保留拒绝原因有助于定位输入问题。
 
+## 可逆的原位残留诊断
+
+~~~sh
+python contact_candidate.py --ply model.ply --rows rows.npy > frame.json
+python residual_candidates.py --ply model.ply --rows rows.npy --frame frame.json --protect-rows keep.npy --out review
+~~~
+
+先确认候选面位置、尺度及法向。法向朝向待移除实例。`keep.npy` 标识要保护的其他实例和环境行，必须与目标行互斥。默认只建议隐藏贴近目标、离开支撑面且沿法线两个标准差范围仍在其上方的高斯。该筛选可能漏掉物体内部未覆盖的高斯。
+
+仅在确认**孤立、近凸的实心物体**及周围保护范围后，可在第二条命令另选新输出目录，并显式加 `--solid-envelope`。它在多个方向用稳健投影区间约束原对象内部，提出额外排除行号。不要用在开口容器、网篓、堆叠件或其他物体穿过的空间中。该模式强制要求保护掩码，但不会自动判断掩码是否完整。
+
+两种策略均只输出 `extra.npy`（候选增量）、`proposed.npy`（与原有行的并集）及 `review.json`，不会修改原资产。复核后才将所选行用作独立 repair 任务的 `--rows`。保护行约束排除建议，修补阶段保护真实孔槽仍需指定 `--protect`。优先对比目标移除前、直接移除、补片和额外清残四种结果，特别检查侧面与接触带。不要根据单个视角的亮度阈值宣称背景已经恢复。
+
 ## 可选的 GPU 透视检查
 
 在已配置 PyTorch、CUDA、gsplat 和 plyfile 的独立环境中，指定一张空闲卡执行。CPU 算法本身无需这些包。
