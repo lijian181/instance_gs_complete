@@ -2,6 +2,64 @@
 
 [研究线 A · 背景修补](https://github.com/lijian181/instance_gs_complete/tree/research/background-repair)
 
+## 第二轮 · 面向原视角保护的外观迁移
+
+**第二轮命令行默认使用 `--mode structured`。** 调用 Python 函数时请显式传入 `mode="structured"`，早期函数调用保留原默认值。算法只处理用户确认的局部缺面，不会自行识别整件物体的缺失面。适用对象应当有足够的相邻可见面，建议先对齐物体局部坐标轴。以下为独立实验选项，产品交互仍可沿用自动修补和手动修补。
+
+### 在已有残缺实例上使用
+
+输入是单份已经分离好的高斯 PLY 与**独立指定的缺面区域**。先检查分割中是否混入多个工件，再借助原相机、几何结构或人工指示确定一个实际应有材质的缺面。不要把正常开口、薄壁或两个工件间的空隙当作待封闭的洞。
+
+例如，在与实例相同的坐标系和单位下建立 `roi.json`。下列数值仅展示格式。方向 `x+` 表示只在 `x > gate` 的一侧提议，`lo` 和 `hi` 为另外两轴按 x、y、z 的自然顺序排列的范围，故此例为 y 和 z。负向如 `x-` 代表小于 gate 的一侧。保护盒坐标顺序为 x、y、z 最小值及 x、y、z 最大值。保护仅限制新增中心，椭球尾部仍可能越界。
+
+~~~json
+{
+  "side": "x+",
+  "gate": 0,
+  "lo": [-0.1, -0.1],
+  "hi": [0.1, 0.1],
+  "protected": [[0, 0.08, -0.1, 0.25, 0.10, 0.1]]
+}
+~~~
+
+~~~sh
+python -m object_completion.appearance --mode structured --input partial.ply --region-json roi.json --out candidate
+~~~
+
+也可用 `--side x+ --gate 0 --uv -.1 -.1 .1 .1` 替换 `--region-json roi.json`。用 `--protect` 追加保护盒。可将同一输入上生成的 `candidate.json` 用作区域文件，程序会核对其中的 `observed_hash`。批量试验和单实例命令调用相同补全函数。已传入的缺面必须由外部确认，尤其在复杂反光和不完整观测下，需要检查候选的旋转表现。不要直接将生成面作为碰撞几何。
+
+### 复现受控裁切试验
+
+第二轮保留首轮的 `benchmark`、`repair`、`report` 和 `check_views.py`。先锁定同一份裁切输入，再跑新方法。可用 `--no-render` 跳过首轮 CPU 正交诊断，后续使用同一套透视相机比较。每个方法使用独立、尚不存在的结果目录。
+
+~~~sh
+python -m object_completion benchmark inputs/item.ply --guard --no-render --out first/item
+python -m object_completion.appearance --source first --out second --mode hybrid
+python -m object_completion.appearance --source first --out color --mode harmonize
+python -m object_completion.appearance --source first --out balanced --mode balanced
+python -m object_completion.appearance --source first --out lines --mode directional
+python -m object_completion.appearance --source first --out structured --mode structured
+python -m object_completion.score_second --source first --out structured --inputs inputs --save analysis.json
+python compare_views.py --first first --second structured --inputs inputs --out paired
+python check_views.py --kind object --inputs inputs --reports first/*/summary.json --use-guard --out check-first
+python check_views.py --kind object --inputs inputs --reports structured/*/summary.json --out check-second
+~~~
+
+在安装 Torch、gsplat 和 plyfile 的环境中选择一张空闲 CUDA 卡运行 `compare_views.py`。该命令逐项核对首轮输入指纹和保留行，以同一裁切前参考和掩码评估两轮预测，首轮取带反面保护的 guarded 结果。四列依次为原参考、裁切输入、首轮、第二轮。输出中的 `active_first` 只统计第一轮已有候选的方向，`initial_abstentions` 单列其余有效方向。前侧取 0° 和 ±35°，背面取 180°，`spill_mae` 检查规定改动区以外的颜色漂移。局部误差与外溢需要同时看。
+
+**几何和外观处理。** 在用户指定的物体局部方向上建立切向坐标，沿缺口外环均匀选取代表高斯。利用可见边缘的局部深度中位数与鲁棒距离权重，估计每个候选位置的深度、色调和不确定性。邻域高阶 SH 先限幅再融合，衰减原供体的方向性光照残留，不改保留行。
+
+- `harmonize` 沿用首轮择优候选的中心、尺度和旋转，结合对侧投影支持、局部高度一致性及边缘匹配得分调整新增点透明度，迁移局部基础色和高阶 SH。无可用外环时沿用首轮候选。
+- `hybrid` 在外环和对侧均有支持时，另尝试用切向规则采样和鲁棒高度场恢复缺面。低置信区域减小不透明度，证据不足回退到 `harmonize`。对侧有点只表示投影有支撑，不足以证明缺口应封闭。严禁用猜测的表面自动更改碰撞体。
+- `balanced` 在 `hybrid` 的规则采样之外，按切向距离挑选尚未覆盖的原供体，调整其基色、高阶 SH 与不透明度后加入补片。用于检验不规则轮廓的覆盖与外观取舍。仍须检查高斯尾部和反面对已知区域的影响。
+- `directional` 以 `balanced` 为基础，从残缺面的四条外围窄带按深度和透明度合成颜色。由对边共同可见范围、带通亮度的相关性和相对偏移，估计跨越缺口的近似直线纹理。支持充分时加密切向采样，沿估计方向插值并限制高阶 SH 漂移。诊断保存在 `structure` 字段，`axis` 是两个局部切向之一，`shift` 按 96 个采样段计，`transfer_fraction` 只表示发生转移的规则采样比例。弱对比、遮挡或无稳定对应时沿用 `balanced`。这类线性外推不适用于恢复文字、复杂标志或从未见过的图案。
+
+- `structured` 在可见外环判断镜像最匹配时，保留镜像候选的中心、尺度和方向。结合外环基础色、局部高度一致度与反射后的 SH 细节来校色。对边亮暗变化同向时有限增强纹理对比，降低平滑带来的灰斑。其他供体使用 `directional` 的几何与对边增强。残缺实例无法证明其正背面自带相同的图案，镜像选择和补面结果仍需复核。
+
+**输入隔离。** 批量模式读取首轮的缺损 PLY、ROI、保护区和最小透明度。首轮汇总中的原模型指纹、方向、裁切尺寸、评估分辨率及样本不足标识仅用于核验与对齐。补全函数不接收完整模型、测试截图、留出行、渲染器评估分数或原候选的指标。仍然纳入首轮拒绝的有效裁切。新目录中的 `partial.ply` 为相同输入，`completed.ply` 已含补片，`candidate.json` 记录方法、行数、核心秒数、回读结果和输入指纹。
+
+**评价边界。** 单独运行 `score_second` 才读取完整实例与留出行号。它核对原始指纹和每行保留数据，统计相同区域、容差和样本上的新增行数与几何分数。第二轮的汇总文件供 `check_views.py` 和 `score_second` 使用，不与首轮 CPU `report` 混合。除共同比较的全部有效方向，还应分列首轮已补、首轮拒绝后新增候选和样本不足。几何恢复、颜色恢复和原有表面遮挡需分别解读。
+
 研究已分离的刚性物体在平移、翻转或旋转时暴露的缺面。输入是一个实例的标准二进制 3DGS PLY，也可从同一文件按行号提取实例。工具只在独立输出目录写候选。它不会修改训练器、场景文件、枢轴、碰撞体或背景。
 
 ## 能回答的问题
