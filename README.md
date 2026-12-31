@@ -17,6 +17,90 @@ python -m gs_background benchmark --ply model.ply --cases 3 --seed 42 --out run-
 
 对多个不同底模运行后，可以执行 `python summarize.py run-01/metrics.json run-02/metrics.json`。按场景等权汇总，不输出底模路径或文件指纹。脚本拒绝相同输入文件指纹重复进入一次统计。正式比较还需按采集分组，避免同一现场的不同模型被当作多个独立场景。
 
+## 第二轮 · 按实例提出可复核背景
+
+单件移除、复核错分和同面整组移除分别评估。程序生成的是可检查的候选。通过几何门槛只表示能构造补片，不能推断光照、孔槽或物理接触正确。
+
+给定原始场景、一个要移走的实例及其余实例和必须保留的部位，运行：
+
+~~~sh
+python -m gs_background.recover --ply model.ply --rows part.npy \
+  --protect-rows other_parts.npy --protect-rows fixture.npy \
+  --out candidate --preview-ply
+~~~
+
+输入掩码均为同一底模的零基整数行号或等长布尔向量。可另传 `--support surface.npy` 限定承托面与材质搜索。程序默认保留独立补片和可逆增量。只有添加 `--preview-ply` 才写含补片的完整预览。先读 `review.json` 的 `status`，`abstained` 表示证据不足，`candidate` 表示必须复核的视觉候选。
+
+1. 从候选承托面中排除全部移动目标。跨多物体复用空间索引和全局平面候选，再在每个目标附近以独立环带的几何集中度、覆盖扇区和物体单侧性判断局部层。目标最低可见部分明显离开支撑时，还要求更强的共面证据并检查遮挡。`diagnostics.projected` 为真时只能视作推断出来的背景，不代表物理接触。
+2. 在局部 UV 中处理实例投影。截取邻近环带，每个小格选一颗靠前且可见的高斯，根据朝向观察者的球谐颜色和周围格的稳健共识判断材质。此步骤避免高密度、低透明度的背面点或远处标识以绝对数量影响结果。仍需检查反光与低纹理区的颜色。
+3. 区分承托面上方的残留、表面染色和缺失覆盖。默认沿投影形状工作。只有已确认目标独立、近凸、实心，且提供保护行时，才可加 `--solid` 测试多高度投影包络。**不要对镂空容器、明显堆叠或结构不明的零件批量打开此选项。** 其他目标的受保护高斯行不会被删改，仍需检查渲染遮挡和邻接外溢。
+4. 对缺口按面法向生成薄椭球，只在需要的区间写入补片。预览结果只是视觉层，遮挡关系未知的区域无法仅由单次重建确定真实外观或结构。错误的实例标签、贴面残留和镜面反光仍可能留下伪影。
+
+对人工确认、已标出保护物的孤立实心零件，可在 `--solid` 基础上再加 `--polish`。程序在局部法向和四个斜向比较 SH 辐射与承托面颜色，仅校正近面及窄边界的异常值，几何与不透明度沿用同一实心候选。此步骤用于较均匀的承托材料，可能抹去原有印字或真实暗线。务必把这些特征列为保护行，并对比不启用此项的版本。亮度变化不能证明恢复了真实底色。
+
+批量使用时可共享 `Scene`，但始终从原底模独立提议。以下示例假设 `member` 和 `other` 是原始行序下互斥的布尔数组。
+
+~~~python
+from gs_background.ply import load
+from gs_background.round2 import Scene, propose
+from gs_background.repair import Unsupported
+
+rows = load("model.ply")
+scene = Scene(rows, exclude=member | other)
+try:
+    result = propose(scene, member, protected=other)
+except Unsupported as exc:
+    print("需要复核", exc)
+else:
+    preview = result.compose(rows, member)
+    print(result.info)
+~~~
+
+`update.npz` 中的 `member`、`extra` 和 `edited` 分别为原实例、候选残留及仅改色行，`recolored` 按 `edited` 的次序提供新属性，`donors` 为新增高斯对应的供体行。原始行索引不能跨版本套用。不要把多个完整的预览 PLY 直接叠加。
+
+### 单独诊断实例标签相互混入
+
+若俯视图已确认若干工件各自是分开的单个连通主体，可另外调用 `reviewed, info = split_islands(scene, labels)`（从 `gs_background.round2` 导入）。`labels` 是实例名到互斥布尔行掩码的字典，`scene.exclude` 应覆盖所有这些实例。算法在共享面的投影里寻找主要连通岛，按岛内各源标签的行数做全局一对一匹配。它只在原有目标并集内提出重分配建议，不会将背景变成实例。
+
+~~~sh
+python -m gs_background.review_labels --ply model.ply --rows a.npy b.npy c.npy --out review
+~~~
+
+查看 `review/labels.json`。只有返回 `candidate` 时才会在此目录中得到按输入顺序编号的 `item_01.npy` 至 `item_03.npy`。若确认采用新归属，可用 `item_01.npy` 作为目标，并分别用 `--protect-rows` 指定另外两份候选。在原标签和复核标签的两套对照中，保护身份都应与当前版本的成员对应。其他环境保护行需额外传入。
+
+务必先核对 `info["components"]`（每行一个岛，每列一个源标签）、`info["labels"]`（列序）、`info["selected"]`（每行对应的标签列号）和 `info["reassigned"]`（改变归属的行数）。独立保留原标签对照，在相同输入相机上检查邻居是否仍完整。重分配可能损害相邻工件，不能未经审核写回现有成员。未经确认的堆叠、遮挡、镂空及多部件场景不能套用。此实验会改变实例掩码，禁止合并到固定掩码的成功率。
+
+### 已知圆形缺口的受控比较
+
+第二轮另提供 `gs_background.round2.repair_controlled(observed, frame, protect)`，用于对首轮预先固定的局部缺口进行同条件复核。它只接收受损表面、局部框架和保护盘，不接收完整真值。该通道与真实实例移除的 `propose` 分开评价。首轮 `benchmark` 命令仍复现旧算法。
+
+| method | 作用 |
+|---|---|
+| `baseline` | 保留首轮带外环修色的成块迁移 |
+| `conservative` | 默认。参考区颜色变化大时回退到首轮输出，材质稳定时尝试抑制异常颜色 |
+| `adaptive` | 对照。按邻域颜色偏差调整权重，可能在高纹理表面退化 |
+| `texture` | 对照。用多个观察方向的外环相似性选择相邻纹理块，按共识调整新增高斯的颜色与高阶 SH |
+
+对同一份已完成的首轮 benchmark 逐次复测，参考层只用于评分。以下最后两个命令需要一张空闲的 CUDA 卡和可选 GPU 依赖。不能混合统计自动选区与人工限定支撑层。
+
+~~~sh
+python compare_slabs.py --first run-01/metrics.json --method texture --out round-two
+python check_views.py --kind background --reports run-01/metrics.json --out gpu-first
+python check_views.py --kind background --reports round-two/metrics.json --out gpu-second
+~~~
+
+### 另选实验 · 多件同时移除
+
+只在确认若干物体同处一个连续、无其他障碍的平面时使用。先根据多个可信平面候选复核法向与高度，中心取在承托面上，半径覆盖目标群。将需要一次移除的行掩码分开传入，固定对象、孔槽、标识及其他禁写区另用布尔向量保护。示例数值仅演示接口。
+
+~~~sh
+python -m gs_background.group_surface --reviewed-flat-surface \
+  --ply model.ply --rows a.npy b.npy c.npy --protect-rows keep.npy \
+  --center 0 0 0 --normal 0 0 1 --radius 1 --out group
+~~~
+
+程序在同一面上累积目标轮廓，保留目标间空隙、保护区域和原行索引记录。输出 `background.ply`（已包含补片）、`patch.ply`、`delta.npz` 和 `review.json`。可在已确认背景为单一材质时另用 `--uniform`，扩大接触带、抑制方向性异常色并按局部纹理块传色。这可能抹掉真实的细线和凹槽。堆叠件、托盘、不同支撑面或标签有歧义时不适用。该实验不计入逐实例候选率，务必独立检查材质、边界和侧视角。
+
 ## 受控实验
 
 1. 在原场景按几何和可见性启发式发现候选面。不使用固定的 Z 轴朝向或固定毫米采样间距。候选来自高斯中心及不透明度，可能是地面、墙面或设备面，不能推断其物理用途。
